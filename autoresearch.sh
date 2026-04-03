@@ -6,10 +6,12 @@ cd "$(dirname "$0")"
 export CUDA_VISIBLE_DEVICES=""
 export PYTHONPATH="$PWD"
 
-# Measure inference time on a representative frame
-INFERENCE_OUTPUT=$(venv/bin/python -c "
-import cv2, time, numpy as np, sys
+# Run everything in one Python process for reliability
+venv/bin/python -c "
+import cv2, time, numpy as np, sys, re
 sys.path.insert(0, '.')
+
+# --- Phase 1: Inference benchmark ---
 from src.detection.pose import PoseDetector
 
 cap = cv2.VideoCapture('tests/fixtures/7-jumps.mp4')
@@ -22,7 +24,7 @@ det = PoseDetector()
 for _ in range(5):
     det.process_frame(frame)
 
-# Benchmark (20 iterations for stability)
+# Benchmark (20 iterations)
 times = []
 for i in range(20):
     start = time.time()
@@ -30,41 +32,29 @@ for i in range(20):
     elapsed = time.time() - start
     times.append(elapsed * 1000)
 
-# Report median for stability
 times.sort()
-median = times[len(times)//2]
-mean = sum(times) / len(times)
-print(f'inference_median_ms={median:.1f}')
-print(f'inference_mean_ms={mean:.1f}')
+median_ms = times[len(times)//2]
+mean_ms = sum(times) / len(times)
+uses_torch = 1 if 'torch' in sys.modules else 0
 
-# Check if torch is imported (GPU dependency indicator)
-import sys as _sys
-uses_torch = 'torch' in _sys.modules
-print(f'uses_torch={1 if uses_torch else 0}')
-" 2>&1) || {
-    echo "Inference benchmark failed"
-    echo "$INFERENCE_OUTPUT"
-    echo "METRIC inference_ms=9999"
-    echo "METRIC tests_passed=0"
-    exit 1
-}
+print(f'Inference: median={median_ms:.1f}ms mean={mean_ms:.1f}ms uses_torch={uses_torch}')
+print(f'METRIC inference_ms={median_ms:.1f}')
+print(f'METRIC uses_torch={uses_torch}')
+" 2>&1
 
-echo "$INFERENCE_OUTPUT"
-
-# Extract inference time
-INFERENCE_MS=$(echo "$INFERENCE_OUTPUT" | grep 'inference_median_ms=' | cut -d= -f2)
-USES_TORCH=$(echo "$INFERENCE_OUTPUT" | grep 'uses_torch=' | cut -d= -f2)
-
-# Run accuracy tests
+# --- Phase 2: Accuracy tests ---
 TEST_OUTPUT=$(venv/bin/python tests/test_jump_detection.py 2>&1) || true
-
 echo "$TEST_OUTPUT" | tail -20
 
-# Parse test results
+# Parse test results in a separate Python call, passing via file
+TMPFILE=$(mktemp)
+echo "$TEST_OUTPUT" > "$TMPFILE"
+
 venv/bin/python -c "
 import re, sys
 
-output = '''$(echo "$TEST_OUTPUT" | sed "s/'/\\\\'/g")'''
+with open('$TMPFILE') as f:
+    output = f.read()
 
 results = []
 for line in output.split('\n'):
@@ -74,13 +64,11 @@ for line in output.split('\n'):
         name = m.group(2)
         expected_str = m.group(3)
         detected = int(m.group(4))
-        
         if '-' in expected_str:
             parts = expected_str.split('-')
             min_exp, max_exp = int(parts[0]), int(parts[1])
         else:
             min_exp = max_exp = int(expected_str)
-        
         results.append((name, min_exp, max_exp, detected, passed))
 
 tests_passed = sum(1 for r in results if r[4])
@@ -92,9 +80,9 @@ for name, min_exp, max_exp, detected, passed in results:
     elif detected > max_exp:
         total_error += detected - max_exp
 
-print(f'METRIC inference_ms=${INFERENCE_MS}')
 print(f'METRIC tests_passed={tests_passed}')
 print(f'METRIC false_positives={false_positives}')
 print(f'METRIC total_error={total_error}')
-print(f'METRIC uses_torch=${USES_TORCH}')
 "
+
+rm -f "$TMPFILE"
