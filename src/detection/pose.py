@@ -1,10 +1,11 @@
 import logging
+import os
 from dataclasses import dataclass
 from typing import Optional
 
 import cv2
 import numpy as np
-from ultralytics import YOLO
+import onnxruntime as ort
 
 logger = logging.getLogger(__name__)
 
@@ -21,11 +22,40 @@ class BodyPosition:
     bbox_width: float = 0.0  # Bounding box width as fraction of frame (for drift normalization)
 
 
-class PoseDetector:
-    """YOLOv8-pose wrapper for jump detection.
+def _nms(boxes: np.ndarray, scores: np.ndarray, iou_threshold: float = 0.45) -> list[int]:
+    """Non-maximum suppression. boxes: (N, 4) as x1,y1,x2,y2. scores: (N,)."""
+    if len(boxes) == 0:
+        return []
 
-    Uses YOLO's human detection + pose estimation which is much better
-    at distinguishing real humans from objects like treadmills.
+    x1, y1, x2, y2 = boxes[:, 0], boxes[:, 1], boxes[:, 2], boxes[:, 3]
+    areas = (x2 - x1) * (y2 - y1)
+    order = scores.argsort()[::-1]
+
+    keep = []
+    while len(order) > 0:
+        i = order[0]
+        keep.append(i)
+        if len(order) == 1:
+            break
+
+        xx1 = np.maximum(x1[i], x1[order[1:]])
+        yy1 = np.maximum(y1[i], y1[order[1:]])
+        xx2 = np.minimum(x2[i], x2[order[1:]])
+        yy2 = np.minimum(y2[i], y2[order[1:]])
+
+        inter = np.maximum(0.0, xx2 - xx1) * np.maximum(0.0, yy2 - yy1)
+        iou = inter / (areas[i] + areas[order[1:]] - inter + 1e-6)
+
+        inds = np.where(iou <= iou_threshold)[0]
+        order = order[inds + 1]
+
+    return keep
+
+
+class PoseDetector:
+    """ONNX Runtime YOLOv8-pose detector for jump detection.
+
+    Uses ONNX Runtime for CPU-optimized inference without PyTorch/CUDA dependency.
     """
 
     # YOLO pose keypoint indices
@@ -54,97 +84,173 @@ class PoseDetector:
         min_tracking_confidence: float = 0.5,  # Ignored, kept for API compatibility
         track_point: str = "nose",
     ):
-        # Load YOLOv8 pose model (downloads automatically on first run)
-        # Using yolov8n-pose for speed (15+ FPS), yolov8m-pose for better accuracy
-        model_name = "yolov8n-pose.pt"
-        logger.info(f"Loading YOLO pose model: {model_name}")
-        self.model = YOLO(model_name)
+        # Find ONNX model - prefer 384x640 (optimized for 16:9 video)
+        model_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        onnx_path = os.path.join(model_dir, "yolov8n-pose-416x640.onnx")
+        if not os.path.exists(onnx_path):
+            onnx_path = os.path.join(model_dir, "yolov8n-pose-640.onnx")
+        if not os.path.exists(onnx_path):
+            onnx_path = os.path.join(model_dir, "yolov8n-pose.onnx")
+
+        if not os.path.exists(onnx_path):
+            pt_path = os.path.join(model_dir, "yolov8n-pose.pt")
+            if os.path.exists(pt_path):
+                logger.info(f"ONNX model not found, exporting from {pt_path}...")
+                from ultralytics import YOLO
+                model = YOLO(pt_path)
+                model.export(format='onnx', imgsz=[384, 640], simplify=True)
+                onnx_path = os.path.join(model_dir, "yolov8n-pose.onnx")
+            else:
+                raise FileNotFoundError(f"No ONNX model found")
+
+        logger.info(f"Loading ONNX pose model: {onnx_path}")
+        sess_opts = ort.SessionOptions()
+        sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        sess_opts.intra_op_num_threads = 12
+        sess_opts.inter_op_num_threads = 1
+        sess_opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        self.session = ort.InferenceSession(onnx_path, sess_options=sess_opts, providers=['CPUExecutionProvider'])
+        self.input_name = self.session.get_inputs()[0].name
+        input_shape = self.session.get_inputs()[0].shape
+        self.input_h = input_shape[2]  # e.g. 384
+        self.input_w = input_shape[3]  # e.g. 640
 
         self.min_confidence = min_detection_confidence
-        self.min_head_confidence = 0.3  # Minimum confidence for head keypoints
+        self.min_head_confidence = 0.3
         self.track_point = track_point
+
+        # Pre-compute letterbox parameters (assumes consistent input resolution)
+        self._lb_scale = None
+        self._lb_pad_w = 0
+        self._lb_pad_h = 0
+        self._lb_new_w = 0
+        self._lb_new_h = 0
 
         # For debug visualization
         self.last_results = None
         self.last_rejection_reason = None
         self.last_keypoints = None
         self.last_bbox = None
-        self.all_keypoints = []  # All detected people's keypoints
-        self.all_bboxes = []  # All detected people's bboxes
-        self.last_best_idx = 0  # Which detection was selected
+        self.all_keypoints = []
+        self.all_bboxes = []
+        self.last_best_idx = 0
 
-        # Person tracking - prefer staying with the same person
-        self._tracked_position: Optional[tuple[float, float]] = None  # Last known (x, y) of tracked person
-        self._tracking_active = False  # Whether we're actively tracking someone
+        # Person tracking
+        self._tracked_position: Optional[tuple[float, float]] = None
+        self._tracking_active = False
 
-        # Motion tracking - detect static objects
+        # Motion tracking
         self._position_history: list[tuple[float, float]] = []
         self._has_seen_movement = False
         self._log_counter = 0
 
         logger.info(
-            f"Initialized PoseDetector: model={model_name}, min_conf={min_detection_confidence}, tracking={track_point}"
+            f"Initialized PoseDetector: model=ONNX({self.input_h}x{self.input_w}), "
+            f"min_conf={min_detection_confidence}"
         )
+
+    def _compute_letterbox_params(self, h: int, w: int) -> None:
+        """Pre-compute letterbox parameters for given input dimensions."""
+        self._lb_scale = min(self.input_w / w, self.input_h / h)
+        self._lb_new_w = int(w * self._lb_scale)
+        self._lb_new_h = int(h * self._lb_scale)
+        self._lb_pad_w = (self.input_w - self._lb_new_w) // 2
+        self._lb_pad_h = (self.input_h - self._lb_new_h) // 2
+        # Pre-allocate padding buffer
+        self._lb_padded = np.full((self.input_h, self.input_w, 3), 114, dtype=np.uint8)
+
+    def _preprocess(self, frame: np.ndarray) -> np.ndarray:
+        """Letterbox and normalize frame for ONNX input."""
+        h, w = frame.shape[:2]
+
+        # Compute letterbox params once (assumes consistent resolution)
+        if self._lb_scale is None:
+            self._compute_letterbox_params(h, w)
+
+        resized = cv2.resize(frame, (self._lb_new_w, self._lb_new_h))
+
+        # Reset padding buffer and paste resized image
+        self._lb_padded[:] = 114
+        self._lb_padded[self._lb_pad_h:self._lb_pad_h + self._lb_new_h,
+                         self._lb_pad_w:self._lb_pad_w + self._lb_new_w] = resized
+
+        blob = self._lb_padded.astype(np.float32) * (1.0 / 255.0)
+        return np.ascontiguousarray(blob.transpose(2, 0, 1)[np.newaxis])
+
+    def _postprocess(self, output: np.ndarray,
+                     orig_w: int, orig_h: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Parse ONNX output into boxes, confidences, and keypoints."""
+        raw = output[0].T  # (num_anchors, 56)
+
+        confs = raw[:, 4]
+        mask = confs > self.min_confidence
+        raw = raw[mask]
+        confs = confs[mask]
+
+        if len(raw) == 0:
+            return np.empty((0, 4)), np.empty(0), np.empty((0, 17, 3))
+
+        # cx,cy,w,h -> x1,y1,x2,y2
+        cx, cy, bw, bh = raw[:, 0], raw[:, 1], raw[:, 2], raw[:, 3]
+        half_w, half_h = bw * 0.5, bh * 0.5
+        boxes = np.stack([cx - half_w, cy - half_h, cx + half_w, cy + half_h], axis=1)
+
+        keep = _nms(boxes, confs, iou_threshold=0.45)
+        boxes = boxes[keep]
+        confs = confs[keep]
+        raw = raw[keep]
+
+        kpts_raw = raw[:, 5:].reshape(-1, 17, 3)
+
+        # Transform to original frame coords
+        inv_scale = 1.0 / self._lb_scale
+        pad_w, pad_h = self._lb_pad_w, self._lb_pad_h
+        boxes[:, 0] = (boxes[:, 0] - pad_w) * inv_scale
+        boxes[:, 1] = (boxes[:, 1] - pad_h) * inv_scale
+        boxes[:, 2] = (boxes[:, 2] - pad_w) * inv_scale
+        boxes[:, 3] = (boxes[:, 3] - pad_h) * inv_scale
+
+        kpts_raw[:, :, 0] = (kpts_raw[:, :, 0] - pad_w) * inv_scale
+        kpts_raw[:, :, 1] = (kpts_raw[:, :, 1] - pad_h) * inv_scale
+
+        np.clip(boxes[:, 0], 0, orig_w, out=boxes[:, 0])
+        np.clip(boxes[:, 1], 0, orig_h, out=boxes[:, 1])
+        np.clip(boxes[:, 2], 0, orig_w, out=boxes[:, 2])
+        np.clip(boxes[:, 3], 0, orig_h, out=boxes[:, 3])
+
+        return boxes, confs, kpts_raw
 
     def process_frame(self, frame: np.ndarray) -> Optional[BodyPosition]:
         """Process a frame and extract body position."""
         orig_h, orig_w = frame.shape[:2]
-        scale = 1.0
 
-        # Resize for faster inference if needed (skip if already small)
-        if orig_w > 640:
-            scale = 640 / orig_w
-            frame = cv2.resize(frame, (640, int(orig_h * scale)))
+        blob = self._preprocess(frame)
+        output = self.session.run(None, {self.input_name: blob})
+        boxes_xyxy, confs, all_kpts = self._postprocess(output[0], orig_w, orig_h)
 
-        h, w = frame.shape[:2]
-
-        # Run YOLO inference
-        results = self.model(frame, verbose=False, conf=self.min_confidence)
-
-        # Store for debug
-        self.last_results = results
+        # Reset debug state
+        self.last_results = None
         self.last_rejection_reason = None
         self.last_keypoints = None
         self.last_bbox = None
-        self.all_keypoints = []  # All detected people's keypoints
-        self.all_bboxes = []  # All detected people's bboxes
+        self.all_keypoints = []
+        self.all_bboxes = []
         self._log_counter += 1
 
-        # Check if any person detected
-        if len(results) == 0 or results[0].keypoints is None:
+        num_detections = len(confs)
+        if num_detections == 0:
             self.last_rejection_reason = "No person detected"
             return None
 
-        keypoints = results[0].keypoints
-        boxes = results[0].boxes
-
-        if keypoints.xy is None or len(keypoints.xy) == 0:
-            self.last_rejection_reason = "No keypoints"
-            return None
-
-        # Store ALL detected people for debug overlay and find best match
-        num_detections = len(keypoints.xy)
-        head_positions = []  # (idx, head_x, head_y, confidence) for each detection
-        
+        head_positions = []
         for i in range(num_detections):
-            kpts_i = keypoints.xy[i].cpu().numpy()
-            if scale != 1.0:
-                kpts_i = kpts_i / scale
+            kpts_i = all_kpts[i, :, :2]
             self.all_keypoints.append(kpts_i)
-            
-            if boxes.xyxy is not None and len(boxes.xyxy) > i:
-                bbox_i = boxes.xyxy[i].cpu().numpy()
-                if scale != 1.0:
-                    bbox_i = bbox_i / scale
-                self.all_bboxes.append(bbox_i)
-            else:
-                self.all_bboxes.append(None)
-            
-            # Calculate head position for this detection
+            self.all_bboxes.append(boxes_xyxy[i])
+
             head_x, head_y, head_conf = self._get_head_position(kpts_i, orig_w, orig_h)
             if head_x is not None:
-                person_conf_i = boxes.conf[i].item() if boxes.conf is not None else 0.5
-                head_positions.append((i, head_x, head_y, head_conf, person_conf_i))
+                head_positions.append((i, head_x, head_y, head_conf, float(confs[i])))
 
         if not head_positions:
             self.last_rejection_reason = "No valid head positions"
@@ -152,59 +258,44 @@ class PoseDetector:
 
         # Choose which person to track
         if self._tracking_active and self._tracked_position is not None:
-            # Find the detection closest to our tracked position
             tracked_x, tracked_y = self._tracked_position
             best_idx = None
             best_dist = float('inf')
-            
+
             for idx, hx, hy, hconf, pconf in head_positions:
-                # Distance in normalized coordinates
                 dist = ((hx - tracked_x) ** 2 + (hy - tracked_y) ** 2) ** 0.5
                 if dist < best_dist:
                     best_dist = dist
                     best_idx = idx
                     person_conf = pconf
-            
-            # If closest person is too far (>20% of frame), fall back to most confident
+
             if best_dist > 0.2:
-                best_idx = max(head_positions, key=lambda x: x[4])[0]  # Most confident
+                best_idx = max(head_positions, key=lambda x: x[4])[0]
                 person_conf = max(head_positions, key=lambda x: x[4])[4]
         else:
-            # Not tracking yet - use most confident detection
             best_idx = max(head_positions, key=lambda x: x[4])[0]
             person_conf = max(head_positions, key=lambda x: x[4])[4]
 
-        # Get keypoints for best detection
-        kpts = keypoints.xy[best_idx].cpu().numpy()  # Shape: (17, 2)
-        kpts_conf = keypoints.conf[best_idx].cpu().numpy() if keypoints.conf is not None else None
+        kpts = all_kpts[best_idx, :, :2]
+        kpts_conf = all_kpts[best_idx, :, 2]
 
-        # Scale keypoints back to original frame dimensions for overlay
-        if scale != 1.0:
-            kpts = kpts / scale
-
-        # Store for debug visualization and calculate bbox dimensions
         self.last_keypoints = kpts
-        self.last_best_idx = best_idx  # Track which detection is being used
-        bbox_height_norm = 0.0
-        bbox_width_norm = 0.0
-        if boxes.xyxy is not None and len(boxes.xyxy) > best_idx:
-            bbox = boxes.xyxy[best_idx].cpu().numpy()
-            if scale != 1.0:
-                bbox = bbox / scale
-            self.last_bbox = bbox
-            # Calculate bbox dimensions as fraction of frame
-            bbox_height_norm = (bbox[3] - bbox[1]) / orig_h
-            bbox_width_norm = (bbox[2] - bbox[0]) / orig_w
+        self.last_best_idx = best_idx
 
-        # Get head center (average of visible head keypoints for robustness)
+        bbox = boxes_xyxy[best_idx]
+        self.last_bbox = bbox
+        bbox_height_norm = (bbox[3] - bbox[1]) / orig_h
+        bbox_width_norm = (bbox[2] - bbox[0]) / orig_w
+
+        # Head center from visible keypoints
         head_keypoint_indices = [self.NOSE, self.LEFT_EYE, self.RIGHT_EYE, self.LEFT_EAR, self.RIGHT_EAR]
         visible_points = []
         total_conf = 0.0
 
         for idx in head_keypoint_indices:
             x, y = kpts[idx]
-            if x > 0 and y > 0:  # Visible if not (0,0)
-                conf = kpts_conf[idx] if kpts_conf is not None else person_conf
+            if x > 0 and y > 0:
+                conf = float(kpts_conf[idx])
                 visible_points.append((x, y, conf))
                 total_conf += conf
 
@@ -212,28 +303,24 @@ class PoseDetector:
             self.last_rejection_reason = "No head keypoints visible"
             return None
 
-        # Weighted average by confidence
         head_x = sum(p[0] * p[2] for p in visible_points) / total_conf
         head_y = sum(p[1] * p[2] for p in visible_points) / total_conf
         avg_conf = total_conf / len(visible_points)
 
-        # Reject low-confidence head detections (prevents false positives from noise)
         if avg_conf < self.min_head_confidence:
             self.last_rejection_reason = f"Low head confidence ({avg_conf:.2f} < {self.min_head_confidence})"
             if self._log_counter % 30 == 0:
                 logger.debug(f"Rejected - low head confidence: {avg_conf:.2f}")
             return None
 
-        # Normalize coordinates (use original dimensions since kpts are scaled back)
         norm_x = head_x / orig_w
         norm_y = head_y / orig_h
 
-        # Motion filter - reject static objects
+        # Motion filter
         self._position_history.append((norm_x, norm_y))
         if len(self._position_history) > 30:
             self._position_history.pop(0)
 
-        # Need at least 15 frames to check movement
         if len(self._position_history) < 15:
             self.last_rejection_reason = f"Warming up ({len(self._position_history)}/15)"
             return None
@@ -241,18 +328,15 @@ class PoseDetector:
         y_vals = [p[1] for p in self._position_history]
         y_range = max(y_vals) - min(y_vals)
 
-        # Must see significant movement (0.02 = 2%) to be considered a real person
         if y_range >= 0.02:
             self._has_seen_movement = True
 
-        # Reject if we've never seen movement - static object
         if not self._has_seen_movement:
             self.last_rejection_reason = f"No movement yet (y_range={y_range:.3f})"
             if self._log_counter % 30 == 0:
                 logger.debug(f"Rejected - no movement: y_range={y_range:.3f}")
             return None
 
-        # Also reject if currently static (person stopped)
         if y_range < 0.01:
             self.last_rejection_reason = f"Static (y_range={y_range:.3f})"
             return None
@@ -260,7 +344,6 @@ class PoseDetector:
         if self._log_counter % 30 == 0:
             logger.debug(f"Detected: head=({norm_x:.2f}, {norm_y:.2f}), conf={avg_conf:.2f}, person_conf={person_conf:.2f}")
 
-        # Update tracked position for next frame
         self._tracked_position = (norm_x, norm_y)
         self._tracking_active = True
 
@@ -274,7 +357,7 @@ class PoseDetector:
         )
 
     def _get_head_position(self, kpts: np.ndarray, orig_w: int, orig_h: int) -> tuple[Optional[float], Optional[float], float]:
-        """Get normalized head position from keypoints. Returns (x, y, confidence) or (None, None, 0)."""
+        """Get normalized head position from keypoints."""
         head_keypoint_indices = [self.NOSE, self.LEFT_EYE, self.RIGHT_EYE, self.LEFT_EAR, self.RIGHT_EAR]
         visible_points = []
         total_conf = 0.0
@@ -282,7 +365,6 @@ class PoseDetector:
         for idx in head_keypoint_indices:
             x, y = kpts[idx]
             if x > 0 and y > 0:
-                # Assume reasonable confidence if not available
                 visible_points.append((x, y, 0.5))
                 total_conf += 0.5
 
@@ -297,4 +379,4 @@ class PoseDetector:
 
     def close(self) -> None:
         """Release resources."""
-        pass  # YOLO doesn't need explicit cleanup
+        pass
