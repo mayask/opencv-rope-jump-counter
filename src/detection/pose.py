@@ -124,29 +124,41 @@ class PoseDetector:
 
         # Load with best available backend
         self._backend = _BACKEND
-        if self._backend == "openvino" and "fp16" not in os.path.basename(onnx_path):
-            # OpenVINO works best with FP32 ONNX (handles FP16 internally)
-            core = ov.Core()
-            logger.info(f"Loading model with OpenVINO: {onnx_path}")
-            self._ov_model = core.compile_model(onnx_path, 'CPU')
-            self._ov_input = self._ov_model.input(0)
-            self._ov_output = self._ov_model.output(0)
-            # Get input shape from model
-            shape = self._ov_input.shape
-            self.input_h, self.input_w = shape[2], shape[3]
-        elif self._backend == "openvino":
-            # FP16 model - OpenVINO may not load it, try FP32 fallback
-            fp32_path = onnx_path.replace("-fp16", "")
-            if os.path.exists(fp32_path):
+        self._ov_uses_u8 = False
+        if self._backend == "openvino":
+            # OpenVINO works best with FP32 ONNX
+            # If FP16 model selected, try FP32 fallback for OV
+            ov_path = onnx_path
+            if "fp16" in os.path.basename(onnx_path):
+                fp32_path = onnx_path.replace("-fp16", "")
+                if os.path.exists(fp32_path):
+                    ov_path = fp32_path
+            try:
                 core = ov.Core()
-                logger.info(f"Loading model with OpenVINO (FP32): {fp32_path}")
-                self._ov_model = core.compile_model(fp32_path, 'CPU')
+                logger.info(f"Loading model with OpenVINO: {ov_path}")
+                # Use OV preprocessing for uint8 input (faster, avoids Python float conversion)
+                from openvino.preprocess import PrePostProcessor
+                ov_model = core.read_model(ov_path)
+                # Read input shape BEFORE PPP modifies the model
+                orig_shape = ov_model.input(0).shape  # [N, C, H, W]
+                self.input_h = int(orig_shape[2])
+                self.input_w = int(orig_shape[3])
+                # Set up preprocessing: accept NHWC uint8, convert to NCHW float32 internally
+                ppp = PrePostProcessor(ov_model)
+                ppp.input().tensor() \
+                    .set_element_type(ov.Type.u8) \
+                    .set_layout(ov.Layout('NHWC')) \
+                    .set_spatial_static_shape(self.input_h, self.input_w)
+                ppp.input().model().set_layout(ov.Layout('NCHW'))
+                ppp.input().preprocess() \
+                    .convert_element_type(ov.Type.f32) \
+                    .scale(255.0)
+                self._ov_model = core.compile_model(ppp.build(), 'CPU')
                 self._ov_input = self._ov_model.input(0)
                 self._ov_output = self._ov_model.output(0)
-                shape = self._ov_input.shape
-                self.input_h, self.input_w = shape[2], shape[3]
-            else:
-                # Fall back to ONNX Runtime
+                self._ov_uses_u8 = True
+            except Exception as e:
+                logger.warning(f"OpenVINO failed: {e}, falling back to ONNX Runtime")
                 self._backend = "onnxruntime"
                 self._init_ort(onnx_path)
         else:
@@ -216,7 +228,7 @@ class PoseDetector:
         self._lb_padded = np.full((self.input_h, self.input_w, 3), 114, dtype=np.uint8)
 
     def _preprocess(self, frame: np.ndarray) -> np.ndarray:
-        """Letterbox and normalize frame for inference."""
+        """Letterbox frame for inference. Returns NCHW float32 or NHWC uint8 depending on backend."""
         h, w = frame.shape[:2]
         if self._lb_scale is None:
             self._compute_letterbox_params(h, w)
@@ -225,8 +237,13 @@ class PoseDetector:
         self._lb_padded[self._lb_pad_h:self._lb_pad_h + self._lb_new_h,
                          self._lb_pad_w:self._lb_pad_w + self._lb_new_w] = resized
 
-        blob = self._lb_padded.astype(np.float32) * (1.0 / 255.0)
-        return np.ascontiguousarray(blob.transpose(2, 0, 1)[np.newaxis])
+        if self._backend == "openvino" and self._ov_uses_u8:
+            # OpenVINO with preprocessing: pass uint8 NHWC directly
+            return self._lb_padded[np.newaxis]  # (1, H, W, 3) uint8
+        else:
+            # Standard: convert to float32 NCHW
+            blob = self._lb_padded.astype(np.float32) * (1.0 / 255.0)
+            return np.ascontiguousarray(blob.transpose(2, 0, 1)[np.newaxis])
 
     def _infer(self, blob: np.ndarray) -> np.ndarray:
         """Run inference using available backend."""
