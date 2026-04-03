@@ -49,9 +49,39 @@ Optimize the rope-skipping jump detection system to work without expensive GPU w
 - Frame resize from 1920x1080 to 640px already happens in pose.py
 
 ## What's Been Tried
-(Updated as experiments accumulate)
 
-### Baseline
-- YOLOv8n-pose with PyTorch, 640px input, ~44ms/frame CPU
-- All 11 tests passing
+### Baseline (40.8ms)
+- YOLOv8n-pose with PyTorch, 640px input
 - Uses torch: yes (1.5GB+ dependency)
+
+### ONNX Runtime 640px (47-48ms) — WORSE
+- Same resolution as PyTorch but ONNX inference is ~5ms slower
+- Preprocessing overhead adds ~3ms more
+- Dead end at same resolution
+
+### ONNX Runtime 416x640 aspect-ratio-matched (29.8ms) — WIN
+- 16:9 video at 640×640 wastes 40% compute on padding
+- 416×640 matches aspect ratio, only 56px padding
+- Same X resolution (640), still passes all tests
+
+### ONNX Runtime FP16 416x640 (27.6ms) — WIN
+- FP16 model saves ~2ms over FP32 on same resolution
+- Model size 3.5MB vs 12.8MB
+
+### OpenVINO backend (22.6ms) — WIN  
+- OpenVINO 5ms faster than ORT on AMD Ryzen
+- Falls back to ORT if OpenVINO not installed
+
+### OpenVINO uint8 preprocessing (21.4ms) — WIN
+- Pass uint8 directly to OV's C++ preprocessing
+- Avoids Python float conversion overhead
+
+### YOLO11n-pose model (20.1ms) — WIN
+- Newer architecture, same output format
+- 12% faster inference, identical accuracy
+
+### Dead ends
+- 384x640: 10-jumps video detects 11 (off-by-one)
+- Dynamic int8 quantization: slower on Ryzen 3700X (no VNNI)
+- cv2.dnn backend: 89ms, much slower
+- IO binding: <0.2ms savings, not significant

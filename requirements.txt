@@ -4,7 +4,11 @@ uvicorn[standard]==0.34.0
 
 # Computer Vision
 opencv-python-headless==4.10.0.84
-ultralytics>=8.0.0
+
+# Inference Runtime (choose one, OpenVINO preferred for speed)
+openvino>=2024.0.0
+# onnxruntime>=1.17.0  # Alternative: lighter but ~15% slower
+# ultralytics>=8.0.0  # Only needed for model export, not inference
 
 # Async HTTP
 aiohttp==3.11.11
