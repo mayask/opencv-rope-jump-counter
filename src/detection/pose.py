@@ -5,9 +5,20 @@ from typing import Optional
 
 import cv2
 import numpy as np
-import onnxruntime as ort
 
 logger = logging.getLogger(__name__)
+
+# Try OpenVINO first (fastest), fall back to ONNX Runtime
+_BACKEND = None
+try:
+    import openvino as ov
+    _BACKEND = "openvino"
+except ImportError:
+    try:
+        import onnxruntime as ort
+        _BACKEND = "onnxruntime"
+    except ImportError:
+        pass
 
 
 @dataclass
@@ -53,9 +64,10 @@ def _nms(boxes: np.ndarray, scores: np.ndarray, iou_threshold: float = 0.45) -> 
 
 
 class PoseDetector:
-    """ONNX Runtime YOLOv8-pose detector for jump detection.
+    """YOLOv8-pose detector using OpenVINO or ONNX Runtime for CPU inference.
 
-    Uses ONNX Runtime for CPU-optimized inference without PyTorch/CUDA dependency.
+    Eliminates PyTorch/CUDA dependency while maintaining full accuracy.
+    Uses 416x640 input optimized for 16:9 video aspect ratio.
     """
 
     # YOLO pose keypoint indices
@@ -84,17 +96,22 @@ class PoseDetector:
         min_tracking_confidence: float = 0.5,  # Ignored, kept for API compatibility
         track_point: str = "nose",
     ):
-        # Find ONNX model - prefer FP16 416x640 (fastest, optimized for 16:9 video)
         model_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        onnx_path = os.path.join(model_dir, "yolov8n-pose-416x640-fp16.onnx")
-        if not os.path.exists(onnx_path):
-            onnx_path = os.path.join(model_dir, "yolov8n-pose-416x640.onnx")
-        if not os.path.exists(onnx_path):
-            onnx_path = os.path.join(model_dir, "yolov8n-pose-640.onnx")
-        if not os.path.exists(onnx_path):
-            onnx_path = os.path.join(model_dir, "yolov8n-pose.onnx")
 
-        if not os.path.exists(onnx_path):
+        # Find best available ONNX model
+        onnx_path = None
+        for candidate in [
+            "yolov8n-pose-416x640-fp16.onnx",
+            "yolov8n-pose-416x640.onnx",
+            "yolov8n-pose-640.onnx",
+            "yolov8n-pose.onnx",
+        ]:
+            p = os.path.join(model_dir, candidate)
+            if os.path.exists(p):
+                onnx_path = p
+                break
+
+        if onnx_path is None:
             pt_path = os.path.join(model_dir, "yolov8n-pose.pt")
             if os.path.exists(pt_path):
                 logger.info(f"ONNX model not found, exporting from {pt_path}...")
@@ -103,25 +120,46 @@ class PoseDetector:
                 model.export(format='onnx', imgsz=[416, 640], simplify=True, half=True)
                 onnx_path = os.path.join(model_dir, "yolov8n-pose.onnx")
             else:
-                raise FileNotFoundError(f"No ONNX model found")
+                raise FileNotFoundError("No ONNX or PT model found")
 
-        logger.info(f"Loading ONNX pose model: {onnx_path}")
-        sess_opts = ort.SessionOptions()
-        sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        sess_opts.intra_op_num_threads = 12
-        sess_opts.inter_op_num_threads = 1
-        sess_opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-        self.session = ort.InferenceSession(onnx_path, sess_options=sess_opts, providers=['CPUExecutionProvider'])
-        self.input_name = self.session.get_inputs()[0].name
-        input_shape = self.session.get_inputs()[0].shape
-        self.input_h = input_shape[2]  # e.g. 384
-        self.input_w = input_shape[3]  # e.g. 640
+        # Load with best available backend
+        self._backend = _BACKEND
+        if self._backend == "openvino" and "fp16" not in os.path.basename(onnx_path):
+            # OpenVINO works best with FP32 ONNX (handles FP16 internally)
+            core = ov.Core()
+            logger.info(f"Loading model with OpenVINO: {onnx_path}")
+            self._ov_model = core.compile_model(onnx_path, 'CPU')
+            self._ov_input = self._ov_model.input(0)
+            self._ov_output = self._ov_model.output(0)
+            # Get input shape from model
+            shape = self._ov_input.shape
+            self.input_h, self.input_w = shape[2], shape[3]
+        elif self._backend == "openvino":
+            # FP16 model - OpenVINO may not load it, try FP32 fallback
+            fp32_path = onnx_path.replace("-fp16", "")
+            if os.path.exists(fp32_path):
+                core = ov.Core()
+                logger.info(f"Loading model with OpenVINO (FP32): {fp32_path}")
+                self._ov_model = core.compile_model(fp32_path, 'CPU')
+                self._ov_input = self._ov_model.input(0)
+                self._ov_output = self._ov_model.output(0)
+                shape = self._ov_input.shape
+                self.input_h, self.input_w = shape[2], shape[3]
+            else:
+                # Fall back to ONNX Runtime
+                self._backend = "onnxruntime"
+                self._init_ort(onnx_path)
+        else:
+            self._init_ort(onnx_path)
+
+        if self._backend is None:
+            raise ImportError("No inference backend available. Install openvino or onnxruntime.")
 
         self.min_confidence = min_detection_confidence
         self.min_head_confidence = 0.3
         self.track_point = track_point
 
-        # Pre-compute letterbox parameters (assumes consistent input resolution)
+        # Pre-compute letterbox parameters
         self._lb_scale = None
         self._lb_pad_w = 0
         self._lb_pad_h = 0
@@ -147,9 +185,26 @@ class PoseDetector:
         self._log_counter = 0
 
         logger.info(
-            f"Initialized PoseDetector: model=ONNX({self.input_h}x{self.input_w}), "
-            f"min_conf={min_detection_confidence}"
+            f"Initialized PoseDetector: backend={self._backend}, "
+            f"input={self.input_h}x{self.input_w}, min_conf={min_detection_confidence}"
         )
+
+    def _init_ort(self, onnx_path: str) -> None:
+        """Initialize ONNX Runtime session."""
+        import onnxruntime as ort
+        logger.info(f"Loading model with ONNX Runtime: {onnx_path}")
+        sess_opts = ort.SessionOptions()
+        sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        sess_opts.intra_op_num_threads = 12
+        sess_opts.inter_op_num_threads = 1
+        sess_opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        self._ort_session = ort.InferenceSession(
+            onnx_path, sess_options=sess_opts, providers=['CPUExecutionProvider']
+        )
+        self._ort_input_name = self._ort_session.get_inputs()[0].name
+        shape = self._ort_session.get_inputs()[0].shape
+        self.input_h, self.input_w = shape[2], shape[3]
+        self._backend = "onnxruntime"
 
     def _compute_letterbox_params(self, h: int, w: int) -> None:
         """Pre-compute letterbox parameters for given input dimensions."""
@@ -158,30 +213,32 @@ class PoseDetector:
         self._lb_new_h = int(h * self._lb_scale)
         self._lb_pad_w = (self.input_w - self._lb_new_w) // 2
         self._lb_pad_h = (self.input_h - self._lb_new_h) // 2
-        # Pre-allocate padding buffer
         self._lb_padded = np.full((self.input_h, self.input_w, 3), 114, dtype=np.uint8)
 
     def _preprocess(self, frame: np.ndarray) -> np.ndarray:
-        """Letterbox and normalize frame for ONNX input."""
+        """Letterbox and normalize frame for inference."""
         h, w = frame.shape[:2]
-
-        # Compute letterbox params once (assumes consistent resolution)
         if self._lb_scale is None:
             self._compute_letterbox_params(h, w)
 
         resized = cv2.resize(frame, (self._lb_new_w, self._lb_new_h))
-
-        # Reset padding buffer and paste resized image
-        self._lb_padded[:] = 114
         self._lb_padded[self._lb_pad_h:self._lb_pad_h + self._lb_new_h,
                          self._lb_pad_w:self._lb_pad_w + self._lb_new_w] = resized
 
         blob = self._lb_padded.astype(np.float32) * (1.0 / 255.0)
         return np.ascontiguousarray(blob.transpose(2, 0, 1)[np.newaxis])
 
+    def _infer(self, blob: np.ndarray) -> np.ndarray:
+        """Run inference using available backend."""
+        if self._backend == "openvino":
+            result = self._ov_model(blob)
+            return result[self._ov_output]
+        else:
+            return self._ort_session.run(None, {self._ort_input_name: blob})[0]
+
     def _postprocess(self, output: np.ndarray,
                      orig_w: int, orig_h: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Parse ONNX output into boxes, confidences, and keypoints."""
+        """Parse model output into boxes, confidences, and keypoints."""
         raw = output[0].T  # (num_anchors, 56)
 
         confs = raw[:, 4]
@@ -192,7 +249,6 @@ class PoseDetector:
         if len(raw) == 0:
             return np.empty((0, 4)), np.empty(0), np.empty((0, 17, 3))
 
-        # cx,cy,w,h -> x1,y1,x2,y2
         cx, cy, bw, bh = raw[:, 0], raw[:, 1], raw[:, 2], raw[:, 3]
         half_w, half_h = bw * 0.5, bh * 0.5
         boxes = np.stack([cx - half_w, cy - half_h, cx + half_w, cy + half_h], axis=1)
@@ -204,7 +260,6 @@ class PoseDetector:
 
         kpts_raw = raw[:, 5:].reshape(-1, 17, 3)
 
-        # Transform to original frame coords
         inv_scale = 1.0 / self._lb_scale
         pad_w, pad_h = self._lb_pad_w, self._lb_pad_h
         boxes[:, 0] = (boxes[:, 0] - pad_w) * inv_scale
@@ -227,8 +282,8 @@ class PoseDetector:
         orig_h, orig_w = frame.shape[:2]
 
         blob = self._preprocess(frame)
-        output = self.session.run(None, {self.input_name: blob})
-        boxes_xyxy, confs, all_kpts = self._postprocess(output[0], orig_w, orig_h)
+        output = self._infer(blob)
+        boxes_xyxy, confs, all_kpts = self._postprocess(output, orig_w, orig_h)
 
         # Reset debug state
         self.last_results = None
