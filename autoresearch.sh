@@ -20,13 +20,13 @@ cap.release()
 
 det = PoseDetector()
 
-# Warmup
-for _ in range(5):
+# Warmup (more iterations for stable measurements)
+for _ in range(15):
     det.process_frame(frame)
 
-# Benchmark (20 iterations)
+# Benchmark (30 iterations for better median)
 times = []
-for i in range(20):
+for i in range(30):
     start = time.time()
     det.process_frame(frame)
     elapsed = time.time() - start
