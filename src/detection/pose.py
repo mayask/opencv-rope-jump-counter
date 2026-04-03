@@ -234,9 +234,9 @@ class PoseDetector:
         if self._lb_scale is None:
             self._compute_letterbox_params(h, w)
 
-        resized = cv2.resize(frame, (self._lb_new_w, self._lb_new_h))
-        self._lb_padded[self._lb_pad_h:self._lb_pad_h + self._lb_new_h,
-                         self._lb_pad_w:self._lb_pad_w + self._lb_new_w] = resized
+        roi = self._lb_padded[self._lb_pad_h:self._lb_pad_h + self._lb_new_h,
+                               self._lb_pad_w:self._lb_pad_w + self._lb_new_w]
+        cv2.resize(frame, (self._lb_new_w, self._lb_new_h), dst=roi)
 
         if self._backend == "openvino" and self._ov_uses_u8:
             # OpenVINO with preprocessing: pass uint8 NHWC directly
