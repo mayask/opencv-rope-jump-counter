@@ -101,6 +101,7 @@ class PoseDetector:
         # Find best available ONNX model
         onnx_path = None
         for candidate in [
+            "yolo11n-pose-416x640.onnx",
             "yolov8n-pose-416x640-fp16.onnx",
             "yolov8n-pose-416x640.onnx",
             "yolov8n-pose-640.onnx",
