@@ -84,9 +84,11 @@ class PoseDetector:
         min_tracking_confidence: float = 0.5,  # Ignored, kept for API compatibility
         track_point: str = "nose",
     ):
-        # Find ONNX model - prefer 384x640 (optimized for 16:9 video)
+        # Find ONNX model - prefer FP16 416x640 (fastest, optimized for 16:9 video)
         model_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        onnx_path = os.path.join(model_dir, "yolov8n-pose-416x640.onnx")
+        onnx_path = os.path.join(model_dir, "yolov8n-pose-416x640-fp16.onnx")
+        if not os.path.exists(onnx_path):
+            onnx_path = os.path.join(model_dir, "yolov8n-pose-416x640.onnx")
         if not os.path.exists(onnx_path):
             onnx_path = os.path.join(model_dir, "yolov8n-pose-640.onnx")
         if not os.path.exists(onnx_path):
@@ -98,7 +100,7 @@ class PoseDetector:
                 logger.info(f"ONNX model not found, exporting from {pt_path}...")
                 from ultralytics import YOLO
                 model = YOLO(pt_path)
-                model.export(format='onnx', imgsz=[384, 640], simplify=True)
+                model.export(format='onnx', imgsz=[416, 640], simplify=True, half=True)
                 onnx_path = os.path.join(model_dir, "yolov8n-pose.onnx")
             else:
                 raise FileNotFoundError(f"No ONNX model found")
