@@ -98,14 +98,12 @@ class PoseDetector:
     ):
         model_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-        # Find best available ONNX model
+        # Find best available ONNX model (416x640 optimized for 16:9 video)
         onnx_path = None
         for candidate in [
-            "yolo11n-pose-416x640.onnx",
-            "yolov8n-pose-416x640-fp16.onnx",
-            "yolov8n-pose-416x640.onnx",
-            "yolov8n-pose-640.onnx",
-            "yolov8n-pose.onnx",
+            "yolo11n-pose-416x640.onnx",   # Primary: YOLO11 nano (fastest)
+            "yolov8n-pose-416x640.onnx",   # Fallback: YOLOv8 nano
+            "yolov8n-pose.onnx",           # Legacy: square 640x640
         ]:
             p = os.path.join(model_dir, candidate)
             if os.path.exists(p):
@@ -113,33 +111,29 @@ class PoseDetector:
                 break
 
         if onnx_path is None:
+            # Auto-export from PyTorch model if available (one-time)
             pt_path = os.path.join(model_dir, "yolov8n-pose.pt")
             if os.path.exists(pt_path):
                 logger.info(f"ONNX model not found, exporting from {pt_path}...")
                 from ultralytics import YOLO
                 model = YOLO(pt_path)
-                model.export(format='onnx', imgsz=[416, 640], simplify=True, half=True)
+                model.export(format='onnx', imgsz=[416, 640], simplify=True)
                 onnx_path = os.path.join(model_dir, "yolov8n-pose.onnx")
             else:
-                raise FileNotFoundError("No ONNX or PT model found")
+                raise FileNotFoundError(
+                    "No ONNX model found. Place yolo11n-pose-416x640.onnx in the project root."
+                )
 
         # Load with best available backend
         self._backend = _BACKEND
         self._ov_uses_u8 = False
         if self._backend == "openvino":
-            # OpenVINO works best with FP32 ONNX
-            # If FP16 model selected, try FP32 fallback for OV
-            ov_path = onnx_path
-            if "fp16" in os.path.basename(onnx_path):
-                fp32_path = onnx_path.replace("-fp16", "")
-                if os.path.exists(fp32_path):
-                    ov_path = fp32_path
             try:
                 core = ov.Core()
-                logger.info(f"Loading model with OpenVINO: {ov_path}")
+                logger.info(f"Loading model with OpenVINO: {onnx_path}")
                 # Use OV preprocessing for uint8 input (faster, avoids Python float conversion)
                 from openvino.preprocess import PrePostProcessor
-                ov_model = core.read_model(ov_path)
+                ov_model = core.read_model(onnx_path)
                 # Read input shape BEFORE PPP modifies the model
                 orig_shape = ov_model.input(0).shape  # [N, C, H, W]
                 self.input_h = int(orig_shape[2])

@@ -9,5 +9,11 @@ venv/
 .mypy_cache/
 
 *.mp4
-yolov8n-pose.pt
 logs/app.log
+.ov_cache/
+
+# Model files (large binaries, not tracked in git)
+*.pt
+*.onnx
+*.xml
+*.bin

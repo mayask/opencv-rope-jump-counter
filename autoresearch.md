@@ -80,8 +80,19 @@ Optimize the rope-skipping jump detection system to work without expensive GPU w
 - Newer architecture, same output format
 - 12% faster inference, identical accuracy
 
+### Performance breakdown (current best ~19.7ms)
+- _infer (OpenVINO): 18.9ms (96%)
+- Python tracking/head: 0.59ms (3%)
+- _preprocess: 0.15ms (<1%)
+- _postprocess: 0.09ms (<1%)
+
 ### Dead ends
-- 384x640: 10-jumps video detects 11 (off-by-one)
-- Dynamic int8 quantization: slower on Ryzen 3700X (no VNNI)
+- 384x640: false positives or off-by-one at lower resolution
+- Dynamic int8 quantization (ORT): slower on Ryzen 3700X (no VNNI)
+- Static INT8 (NNCF/OV): only 2% faster on this CPU
 - cv2.dnn backend: 89ms, much slower
 - IO binding: <0.2ms savings, not significant
+- OpenVINO model caching: only helps startup, not per-frame
+- OpenVINO internal resize: slower (processes full 1920x1080 frame)
+- INT4 weight compression: no benefit without VNNI
+- Different ONNX opset versions: <0.5ms differences
