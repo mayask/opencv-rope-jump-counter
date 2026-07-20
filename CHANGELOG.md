@@ -4,6 +4,26 @@ Document all algorithm changes, bugs, and findings with timestamps.
 
 ---
 
+## 2026-07-20
+
+### Tuned: Recover subtle and early jumps (garage clip 94 -> 102)
+- **Test case**: `102-104-garage-jump.mp4` (~103 true jumps) - was detecting 94
+- **Root cause analysis**: Peak detection was already finding ~106 head oscillations, but two things dropped real jumps:
+  1. Many valid jumps had head amplitude just below the 6% floor (median ~7% of bbox height, with a long tail at 4-6%), so `min_amplitude=0.06` rejected them.
+  2. The pose motion filter's 15-frame warmup swallowed the first ~0.5s of the clip, dropping the first 1-2 jumps before tracking engaged.
+- **Fix**:
+  - `jump.py`: lowered `min_amplitude` 0.06 -> 0.04.
+  - `pose.py`: lowered motion-filter warmup 15 -> 8 frames.
+- **Result**: 102 jumps (within 102-104). Verified the ~101 head-oscillation ceiling independently across 5 pose models (yolov8n/s, yolo11s, 416x640 & 640x640) and 7 tracking points - all agree, so the remaining margin comes from the warmup, not the amplitude filter.
+- **Trade-offs / risk**: Both changes widen acceptance and can reintroduce false positives (the `min_amplitude` floor and the warmup were part of the static/false-positive guards - see 2025-12-27/28). The `has_seen_movement` (y_range>=0.02) and static (y_range<0.01) gates still apply. NOT yet validated against the `0-*false-positive*` fixtures (not available in this environment); revisit once those clips are added.
+
+### Finding: Pose model is not pinned and dominates accuracy
+- **Issue**: `*.onnx`/`*.pt` are gitignored, so the repo does not pin a model; accuracy depends on whichever file is present.
+- **Data**: On the garage clip, a freshly-exported YOLO11n counted 46 (895/1201 poses, median amplitude 0.055) vs YOLOv8n's 94 (1167/1201 poses, median 0.071) with identical code.
+- **Recommendation**: Pin the intended model (e.g. commit `yolov8n-pose-416x640.onnx` via Git LFS or a checksummed download step). Note `pose.py` prefers `yolo11n-pose-416x640.onnx` if present.
+
+---
+
 ## 2026-01-04
 
 ### Added: Position-based person tracking
@@ -110,12 +130,13 @@ Document all algorithm changes, bugs, and findings with timestamps.
 | Parameter | Value | File | Purpose |
 |-----------|-------|------|---------|
 | `min_head_confidence` | 0.3 | pose.py | Reject noisy detections |
-| `min_amplitude` | 0.06 | jump.py | Min 6% of bbox height |
+| `min_amplitude` | 0.04 | jump.py | Min 4% of bbox height |
 | `max_amplitude` | 0.25 | jump.py | Max 25% of bbox height |
 | `max_x_drift` | 0.25 | jump.py | Max 25% of bbox width |
 | `max_y_drift` | 0.20 | jump.py | Max 20% of bbox height |
 | `max_y_jump` | 0.15 | jump.py | Max 15% Y change per frame (person switch protection) |
 | tracking distance | 0.20 | pose.py | Max 20% distance to stay with tracked person |
+| motion-filter warmup | 8 | pose.py | Frames of history before accepting detections |
 | `confirmation_jumps` | 4 | jump.py | Oscillations before counting |
 | `rhythm_tolerance` | 0.6 | jump.py | 60% interval deviation |
 | `min_jump_gap` | 0.15 | jump.py | Min 0.15s between jumps |

@@ -30,7 +30,7 @@ class JumpDetector:
 
     def __init__(
         self,
-        min_amplitude: float = 0.06,  # Minimum 6% of person's body height
+        min_amplitude: float = 0.04,  # Minimum 4% of person's body height
         max_x_drift: float = 0.25,  # Max 25% horizontal movement (of body width)
         max_y_drift: float = 0.20,  # Max 20% vertical baseline drift (of body height)
         max_jump_interval: float = 1.5,  # Max 1.5 seconds between jumps (slower pace OK)

@@ -390,8 +390,8 @@ class PoseDetector:
         if len(self._position_history) > 30:
             self._position_history.pop(0)
 
-        if len(self._position_history) < 15:
-            self.last_rejection_reason = f"Warming up ({len(self._position_history)}/15)"
+        if len(self._position_history) < 8:
+            self.last_rejection_reason = f"Warming up ({len(self._position_history)}/8)"
             return None
 
         y_vals = [p[1] for p in self._position_history]
