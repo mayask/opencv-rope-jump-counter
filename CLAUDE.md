@@ -31,9 +31,16 @@ make test-cache
 # Run test on a single video
 make test-quick VIDEO=0-false-positive-01.mp4
 
-# Setup venv (first time only)
+# Setup venv + deps + pose model (first time only)
 make setup
+
+# (Re)generate only the pinned pose model (yolov8n-pose-416x640.onnx)
+make model
 ```
+
+The pose model is gitignored (not committed). `make setup`/`make model` export it
+from pinned weights (`requirements-export.txt`) and assert the source checkpoint
+sha256, so the model version stays consistent across machines.
 
 ### When to regenerate cache (`make test-cache`)
 

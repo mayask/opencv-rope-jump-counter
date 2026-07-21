@@ -5,10 +5,14 @@ uvicorn[standard]==0.34.0
 # Computer Vision
 opencv-python-headless==4.10.0.84
 
-# Inference Runtime (choose one, OpenVINO preferred for speed)
+# Inference Runtime. OpenVINO is preferred (faster); onnxruntime is the
+# automatic fallback used by PoseDetector when OpenVINO can't load the model.
 openvino>=2024.0.0
-# onnxruntime>=1.17.0  # Alternative: lighter but ~15% slower
-# ultralytics>=8.0.0  # Only needed for model export, not inference
+onnxruntime>=1.17.0
+# NOTE: the pose MODEL is not shipped in git (see .gitignore). Generate the
+# exact known-good model with `make model`. The export toolchain (ultralytics,
+# torch, ...) is pinned separately in requirements-export.txt so it doesn't
+# bloat the runtime install.
 
 # Async HTTP
 aiohttp==3.11.11

@@ -1,0 +1,10 @@
+# Pinned toolchain to reproduce the exact known-good pose model via `make model`.
+# These are NOT needed to run inference (that only needs requirements.txt); they
+# are only used to export yolov8n-pose-416x640.onnx from the Ultralytics weights.
+# Versions are pinned to the last setup that was verified working so the exported
+# model matches (source checkpoint sha256 is asserted in scripts/export_model.py).
+ultralytics==8.4.102
+torch==2.13.0
+torchvision==0.28.0
+onnx==1.22.0
+onnxslim==0.1.94

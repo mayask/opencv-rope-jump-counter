@@ -1,6 +1,20 @@
+# ---- Stage 1: export the pinned pose model (heavy torch/ultralytics deps) ----
+FROM python:3.11-slim-bookworm AS model-builder
+
+WORKDIR /build
+
+# Export toolchain is pinned so the baked model matches the known-good setup.
+COPY requirements-export.txt .
+RUN pip install --no-cache-dir -r requirements-export.txt
+
+COPY scripts/ ./scripts/
+# Produces /build/yolov8n-pose-416x640.onnx (verifies source checkpoint sha256).
+RUN python scripts/export_model.py
+
+# ---- Stage 2: lean runtime image ----
 FROM python:3.11-slim-bookworm
 
-# Install system dependencies for OpenCV and YOLO
+# System dependencies for OpenCV
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libgl1-mesa-glx \
     libglib2.0-0 \
@@ -17,9 +31,9 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Pre-download YOLOv8 pose model (must be done as root before user switch)
-RUN python -c "from ultralytics import YOLO; YOLO('yolov8n-pose.pt')" \
-    && chmod -R 777 /tmp/Ultralytics
+# Bake in the pose model exported in the builder stage (PoseDetector loads it
+# from the project root). No ultralytics/torch in the final image.
+COPY --from=model-builder /build/yolov8n-pose-416x640.onnx ./yolov8n-pose-416x640.onnx
 
 # Copy application code
 COPY src/ ./src/
