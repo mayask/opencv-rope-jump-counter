@@ -9,7 +9,7 @@ venv/
 .mypy_cache/
 
 *.mp4
-logs/app.log
+logs/
 .ov_cache/
 
 # Model files (large binaries, not tracked in git)

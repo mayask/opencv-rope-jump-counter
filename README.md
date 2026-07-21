@@ -45,6 +45,24 @@ docker compose --profile test up -d
 
 Pre-built image available on Docker Hub: [raregoat8804/opencv-rope-jump-counter](https://hub.docker.com/r/raregoat8804/opencv-rope-jump-counter)
 
+The Docker build exports the pose model itself (multi-stage build), so no model file needs to be present on the host.
+
+### 2b. Or run natively (venv)
+
+The pose model is **not** committed to git (large binary). A from-scratch native
+setup is a single command — it creates the venv, installs deps, and generates the
+exact known-good model (`yolov8n-pose-416x640.onnx`):
+
+```bash
+make setup          # venv + deps + pose model (see requirements-export.txt for pinned toolchain)
+# then run the app (RTSP_URL from your .env or inline):
+CUDA_VISIBLE_DEVICES="" PYTHONPATH=$PWD RTSP_URL="rtsp://localhost:8554/live" venv/bin/python -m src.main
+```
+
+Regenerate just the model at any time with `make model`. The exporter pins the
+Ultralytics version and asserts the source checkpoint's sha256, so the model
+version can't silently drift.
+
 ### 3. View debug page
 
 Open `http://localhost:8080/debug` in a browser to see the live video stream with pose overlay, jump counters, and reset button.
